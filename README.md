@@ -208,6 +208,17 @@ MIT – siehe [LICENSE](LICENSE).
 
 ## Haftungsausschluss
 
-Dieses Projekt steht in keiner Verbindung zur Symcon GmbH. Nutzung auf eigene Gefahr.
-Da Claude eigenständig Skripte ändern und ausführen kann, empfiehlt sich vor produktivem
-Einsatz ein Backup des IP-Symcon Systems.
+Dieses Projekt steht in keiner Verbindung zur Symcon GmbH.
+
+**Die Nutzung erfolgt vollständig auf eigene Gefahr und eigene Verantwortung.** Der Autor
+übernimmt **keinerlei Haftung** für direkte oder indirekte Schäden, Datenverluste,
+Fehlfunktionen, Ausfälle oder sonstige Folgen, die aus der Installation, Konfiguration oder
+Nutzung dieser Software entstehen – gleich aus welchem Rechtsgrund.
+
+Zu beachten ist insbesondere, dass Claude **eigenständig Skripte ändern, ausführen und
+löschen** kann. Vor dem produktiven Einsatz wird dringend ein **vollständiges Backup** des
+IP-Symcon Systems empfohlen. Jeder Nutzer ist selbst dafür verantwortlich, Änderungen vor
+dem Übernehmen zu prüfen.
+
+Die Software wird „wie besehen" („as is") ohne jegliche Gewährleistung bereitgestellt, wie
+in der [MIT-Lizenz](LICENSE) ausgeführt.
