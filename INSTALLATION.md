@@ -212,3 +212,16 @@ Der MCP-Server hat **vollen Schreibzugriff** auf deine IPS-Skripte (lesen,
 ändern, ausführen, löschen). Das ist gewollt – aber behandle die
 `claude_desktop_config.json` wie ein Passwort-File. Sie enthält dein
 Fernzugriff-Passwort im Klartext. Halte den PC entsprechend abgesichert.
+
+---
+
+## Haftungsausschluss
+
+**Die Nutzung dieser Software erfolgt vollständig auf eigene Gefahr und eigene
+Verantwortung.** Der Autor übernimmt **keinerlei Haftung** für direkte oder indirekte
+Schäden, Datenverluste, Fehlfunktionen oder sonstige Folgen, die aus Installation,
+Konfiguration oder Nutzung entstehen – gleich aus welchem Rechtsgrund.
+
+Da Claude eigenständig Skripte ändern, ausführen und löschen kann, wird vor dem
+produktiven Einsatz dringend ein **vollständiges Backup** des IP-Symcon Systems empfohlen.
+Die Software wird „wie besehen" ohne jegliche Gewährleistung bereitgestellt.
