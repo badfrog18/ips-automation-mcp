@@ -1,0 +1,552 @@
+/**
+ * IP-Symcon Automation MCP Server
+ * Für Claude Desktop – stdio Transport
+ *
+ * Ziel: Claude kann IPS-Skripte lesen, analysieren, umschreiben,
+ *       neu erstellen und ausführen → vollautomatische Automation-Entwicklung
+ *
+ * Setup (claude_desktop_config.json):
+ * {
+ *   "mcpServers": {
+ *     "ips-automation": {
+ *       "command": "node",
+ *       "args": ["/pfad/zu/ips-automation-mcp/dist/server.js"],
+ *       "env": {
+ *         "IPS_HOST": "192.168.178.60",
+ *         "IPS_PORT": "3777",
+ *         "IPS_USER": "deine@email.de",
+ *         "IPS_PASS": "deinPasswort"
+ *       }
+ *     }
+ *   }
+ * }
+ */
+
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+
+// ── Konfiguration ─────────────────────────────────────────────────────────────
+const IPS_HOST = process.env.IPS_HOST ?? '127.0.0.1';
+const IPS_PORT = process.env.IPS_PORT ?? '3777';
+const IPS_USER = process.env.IPS_USER ?? '';
+const IPS_PASS = process.env.IPS_PASS ?? '';
+const IPS_URL  = `http://${IPS_HOST}:${IPS_PORT}/api/`;
+
+// ── JSON-RPC Basis-Client ─────────────────────────────────────────────────────
+let rpcId = 0;
+
+async function rpc<T = unknown>(method: string, params: unknown[] = []): Promise<T> {
+  const auth = Buffer.from(`${IPS_USER}:${IPS_PASS}`).toString('base64');
+  const body  = { jsonrpc: '2.0', id: ++rpcId, method, params };
+
+  let res: Response;
+  try {
+    res = await fetch(IPS_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Basic ${auth}` },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (e) {
+    if (e instanceof Error && e.name === 'TimeoutError') {
+      throw new Error(`Timeout (15s) bei ${method} – IPS unter ${IPS_HOST}:${IPS_PORT} erreichbar?`);
+    }
+    throw new Error(`Verbindung zu IPS fehlgeschlagen (${IPS_HOST}:${IPS_PORT}): ${e instanceof Error ? e.message : String(e)}`);
+  }
+
+  if (res.status === 401) {
+    throw new Error(`Authentifizierung fehlgeschlagen (401). IPS_USER/IPS_PASS prüfen.`);
+  }
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${res.statusText} bei ${method}`);
+  }
+
+  // IPS liefert bei Fehlern manchmal HTML statt JSON
+  const text = await res.text();
+  let data: { result?: T; error?: { code: number; message: string } };
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`Ungültige Antwort von IPS bei ${method} (kein JSON): ${text.slice(0, 200)}`);
+  }
+
+  if (data.error) throw new Error(`IPS Fehler [${data.error.code}] bei ${method}: ${data.error.message}`);
+  return data.result as T;
+}
+
+// Hilfsfunktionen
+const ok  = (text: string) => ({ content: [{ type: 'text' as const, text }] });
+const err = (e: unknown)   => ({ content: [{ type: 'text' as const, text: `❌ ${e instanceof Error ? e.message : String(e)}` }], isError: true as const });
+
+// ── MCP Server ────────────────────────────────────────────────────────────────
+const server = new McpServer({ name: 'ips-automation', version: '2.0.0' });
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// GRUPPE 1: SKRIPT-TOOLS  (das Herzstück für Automation-Entwicklung)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/**
+ * Skript-Inhalt lesen
+ * → Claude kann bestehende Automationen analysieren und verstehen
+ */
+server.tool(
+  'script_read',
+  'Liest den PHP-Quellcode eines IP-Symcon Skripts anhand seiner Objekt-ID. ' +
+  'Gibt den vollständigen Skriptinhalt zurück, den Claude analysieren und optimieren kann.',
+  { script_id: z.number().int().positive().describe('Objekt-ID des Skripts in IP-Symcon') },
+  async ({ script_id }) => {
+    try {
+      const info = await rpc<{ ScriptFile: string; ScriptIsBroken: boolean; ScriptExecuted: number }>('IPS_GetScript', [script_id]);
+      const obj  = await rpc<{ ObjectName: string; ObjectInfo: string }>('IPS_GetObject', [script_id]);
+      const content = await rpc<string>('IPS_GetScriptContent', [script_id]);
+      const lastRun = info.ScriptExecuted
+        ? new Date(info.ScriptExecuted * 1000).toLocaleString('de-AT')
+        : 'Noch nie';
+
+      return ok(
+        `📄 Skript: "${obj.ObjectName}" (ID: ${script_id})\n` +
+        `Info: ${obj.ObjectInfo || '–'}\n` +
+        `Defekt: ${info.ScriptIsBroken ? '⚠️ JA' : 'Nein'}\n` +
+        `Zuletzt ausgeführt: ${lastRun}\n` +
+        `${'─'.repeat(60)}\n` +
+        content
+      );
+    } catch (e) { return err(e); }
+  }
+);
+
+/**
+ * Skript-Inhalt schreiben/überschreiben
+ * → Claude kann optimierten Code direkt zurückschreiben
+ */
+server.tool(
+  'script_write',
+  'Schreibt neuen PHP-Code in ein bestehendes IP-Symcon Skript (überschreibt den Inhalt). ' +
+  'Verwende dies nach einer Analyse um optimierten oder reparierten Code zu speichern.',
+  {
+    script_id: z.number().int().positive().describe('Objekt-ID des Skripts'),
+    content:   z.string().min(1).describe('Der neue PHP-Quellcode (vollständig, ersetzt alten Inhalt)'),
+  },
+  async ({ script_id, content }) => {
+    try {
+      const obj = await rpc<{ ObjectName: string; ObjectType: number }>('IPS_GetObject', [script_id]);
+      if (obj.ObjectType !== 3) {
+        const typeNames = ['Kategorie','Instanz','Variable','Skript','Event','Media','Link'];
+        return err(`Objekt #${script_id} ist kein Skript, sondern "${typeNames[obj.ObjectType] ?? obj.ObjectType}". Abgebrochen, um Datenverlust zu vermeiden.`);
+      }
+      await rpc('IPS_SetScriptContent', [script_id, content]);
+      return ok(`✅ Skript "${obj.ObjectName}" (ID: ${script_id}) erfolgreich aktualisiert.\nZeilen: ${content.split('\n').length}`);
+    } catch (e) { return err(e); }
+  }
+);
+
+/**
+ * Neues Skript anlegen
+ * → Claude kann neue Automationen von Grund auf erstellen
+ */
+server.tool(
+  'script_create',
+  'Erstellt ein neues PHP-Skript in IP-Symcon und setzt sofort den Inhalt. ' +
+  'Gibt die neue Skript-ID zurück. Ideal für neue Automationen die Claude komplett erstellt.',
+  {
+    name:      z.string().min(1).describe('Name des neuen Skripts (erscheint im IPS-Objektbaum)'),
+    parent_id: z.number().int().default(0).describe('Übergeordnetes Objekt (0 = Root-Kategorie)'),
+    content:   z.string().min(1).describe('PHP-Quellcode des neuen Skripts'),
+    info:      z.string().default('').describe('Optionale Beschreibung/Info-Text'),
+  },
+  async ({ name, parent_id, content, info }) => {
+    let new_id: number | null = null;
+    try {
+      new_id = await rpc<number>('IPS_CreateScript', [0]); // 0 = PHP Script
+      await rpc('IPS_SetParent', [new_id, parent_id]);
+      await rpc('IPS_SetName', [new_id, name]);
+      if (info) await rpc('IPS_SetInfo', [new_id, info]);
+      await rpc('IPS_SetScriptContent', [new_id, content]);
+      return ok(`✅ Neues Skript erstellt!\nName: "${name}"\nID: ${new_id}\nParent: ${parent_id}\nZeilen: ${content.split('\n').length}`);
+    } catch (e) {
+      // Rollback: bei Teilfehler das halb angelegte Skript wieder entfernen
+      if (new_id !== null) {
+        try { await rpc('IPS_DeleteScript', [new_id]); } catch {}
+      }
+      return err(e);
+    }
+  }
+);
+
+/**
+ * Skript ausführen und Ergebnis zurückbekommen
+ * → Claude kann testen ob sein Code funktioniert
+ */
+server.tool(
+  'script_execute',
+  'Führt ein IP-Symcon Skript aus und gibt das Ergebnis (Return-Value und Laufzeit) zurück. ' +
+  'Claude kann damit eigene Skripte nach dem Schreiben sofort testen.',
+  {
+    script_id:  z.number().int().positive().describe('Objekt-ID des auszuführenden Skripts'),
+    parameters: z.record(z.union([z.string(), z.number(), z.boolean()])).optional()
+                  .describe('Optionale Parameter als Key-Value-Objekt für IPS_RunScriptEx'),
+  },
+  async ({ script_id, parameters }) => {
+    try {
+      const obj   = await rpc<{ ObjectName: string }>('IPS_GetObject', [script_id]);
+      const start = Date.now();
+      let result: string;
+
+      if (parameters && Object.keys(parameters).length > 0) {
+        result = await rpc<string>('IPS_RunScriptEx', [script_id, parameters]);
+      } else {
+        result = await rpc<string>('IPS_RunScript', [script_id]);
+      }
+
+      const ms = Date.now() - start;
+      // Nach Ausführung Skript-Status prüfen
+      const info = await rpc<{ ScriptIsBroken: boolean }>('IPS_GetScript', [script_id]);
+
+      return ok(
+        `▶️ Skript "${obj.ObjectName}" ausgeführt (${ms}ms)\n` +
+        `Status: ${info.ScriptIsBroken ? '❌ FEHLER – Skript ist als defekt markiert!' : '✅ Erfolgreich'}\n` +
+        `Rückgabe: ${result ?? '(kein Rückgabewert)'}`
+      );
+    } catch (e) { return err(e); }
+  }
+);
+
+/**
+ * Alle Skripte auflisten
+ * → Claude bekommt einen Überblick was schon existiert
+ */
+server.tool(
+  'script_list',
+  'Listet alle vorhandenen IP-Symcon Skripte auf (Name, ID, Status, letzter Lauf). ' +
+  'Ideal als erster Schritt um zu verstehen welche Automationen bereits existieren.',
+  {
+    search: z.string().default('').describe('Optionaler Suchbegriff für Skriptnamen (leer = alle)'),
+  },
+  async ({ search }) => {
+    try {
+      const ids    = await rpc<number[]>('IPS_GetScriptList', []);
+      const term   = search.toLowerCase();
+      const lines: string[] = [`📋 IP-Symcon Skripte (${ids.length} gesamt):\n`];
+
+      for (const id of ids) {
+        const obj  = await rpc<{ ObjectName: string; ObjectInfo: string }>('IPS_GetObject', [id]);
+        if (term && !obj.ObjectName.toLowerCase().includes(term)) continue;
+        const info = await rpc<{ ScriptIsBroken: boolean; ScriptExecuted: number }>('IPS_GetScript', [id]);
+        const lastRun = info.ScriptExecuted
+          ? new Date(info.ScriptExecuted * 1000).toLocaleString('de-AT')
+          : 'nie';
+        const status = info.ScriptIsBroken ? '❌' : '✅';
+        lines.push(`${status} #${id.toString().padEnd(8)} "${obj.ObjectName}"${obj.ObjectInfo ? ' – ' + obj.ObjectInfo : ''} (zuletzt: ${lastRun})`);
+      }
+
+      return ok(lines.join('\n'));
+    } catch (e) { return err(e); }
+  }
+);
+
+/**
+ * Skript löschen
+ */
+server.tool(
+  'script_delete',
+  'Löscht ein IP-Symcon Skript dauerhaft. Vorsicht: nicht rückgängig machbar!',
+  { script_id: z.number().int().positive().describe('Objekt-ID des zu löschenden Skripts') },
+  async ({ script_id }) => {
+    try {
+      const obj = await rpc<{ ObjectName: string }>('IPS_GetObject', [script_id]);
+      await rpc('IPS_DeleteScript', [script_id]);
+      return ok(`🗑️ Skript "${obj.ObjectName}" (ID: ${script_id}) wurde gelöscht.`);
+    } catch (e) { return err(e); }
+  }
+);
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// GRUPPE 2: VARIABLEN & OBJEKTE  (Kontext für die Automationen)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/**
+ * Variablen/Objekte suchen
+ * → Claude findet IDs für Geräte/Sensoren die im Skript verwendet werden sollen
+ */
+server.tool(
+  'object_search',
+  'Sucht IP-Symcon Objekte nach Name (Teilmatch). Gibt ID, Typ, aktuellen Wert zurück. ' +
+  'Claude braucht das um die richtigen Variablen-IDs für neue Skripte zu finden.',
+  {
+    query:   z.string().min(2).describe('Suchbegriff, z.B. "Pool", "Temperatur", "Licht"'),
+    types:   z.array(z.number().int().min(0).max(6)).default([]).describe(
+               'Objekttypen filtern: 0=Kat, 1=Inst, 2=Var, 3=Skript, 4=Event, 5=Media, 6=Link (leer=alle)'
+             ),
+    max:     z.number().int().min(1).max(100).default(30).describe('Max. Ergebnisse'),
+  },
+  async ({ query, types, max }) => {
+    try {
+      // IPS_GetObjectList liefert ein Array aller Objekt-IDs
+      const ids = await rpc<number[]>('IPS_GetObjectList', []);
+      const term = query.toLowerCase();
+      const typeNames = ['Kategorie','Instanz','Variable','Skript','Event','Media','Link'];
+
+      // Objekte parallel in Blöcken lesen (Concurrency begrenzen, um IPS nicht zu fluten)
+      const BATCH = 25;
+      const matched: Array<{ id: number; name: string; type: number }> = [];
+
+      for (let i = 0; i < ids.length && matched.length < max; i += BATCH) {
+        const slice = ids.slice(i, i + BATCH);
+        const objs = await Promise.all(slice.map(async id => {
+          try {
+            const o = await rpc<{ ObjectName: string; ObjectType: number }>('IPS_GetObject', [id]);
+            return { id, name: o.ObjectName, type: o.ObjectType };
+          } catch { return null; }
+        }));
+        for (const o of objs) {
+          if (!o) continue;
+          if (!o.name.toLowerCase().includes(term)) continue;
+          if (types.length > 0 && !types.includes(o.type)) continue;
+          matched.push(o);
+          if (matched.length >= max) break;
+        }
+      }
+
+      if (matched.length === 0) {
+        return ok(`🔍 "${query}" – keine Treffer.`);
+      }
+
+      // Werte für Variablen-Treffer parallel nachladen
+      const lines: string[] = [`🔍 "${query}" – ${matched.length} Treffer${matched.length >= max ? ' (Limit erreicht)' : ''}:\n`];
+      const withValues = await Promise.all(matched.map(async h => {
+        let extra = '';
+        if (h.type === 2) {
+          try { extra = ` = ${await rpc<string>('GetValueFormatted', [h.id])}`; } catch {}
+        }
+        return `#${String(h.id).padEnd(8)} [${typeNames[h.type] ?? h.type}] "${h.name}"${extra}`;
+      }));
+      lines.push(...withValues);
+
+      return ok(lines.join('\n'));
+    } catch (e) { return err(e); }
+  }
+);
+
+/**
+ * Variable lesen
+ */
+server.tool(
+  'variable_read',
+  'Liest den aktuellen Wert einer IP-Symcon Variable (formatiert und roh).',
+  { variable_id: z.number().int().positive() },
+  async ({ variable_id }) => {
+    try {
+      const obj       = await rpc<{ ObjectName: string }>('IPS_GetObject', [variable_id]);
+      const formatted = await rpc<string>('GetValueFormatted', [variable_id]);
+      const raw       = await rpc('GetValue', [variable_id]);
+      const varInfo   = await rpc<{ VariableType: number; VariableProfile: string; VariableUpdated: number }>(
+        'IPS_GetVariable', [variable_id]
+      );
+      const typeNames = ['Boolean','Integer','Float','String'];
+      const updated   = new Date(varInfo.VariableUpdated * 1000).toLocaleString('de-AT');
+
+      return ok(
+        `📊 Variable "${obj.ObjectName}" (#${variable_id})\n` +
+        `Typ: ${typeNames[varInfo.VariableType] ?? varInfo.VariableType}\n` +
+        `Profil: ${varInfo.VariableProfile || '–'}\n` +
+        `Wert: ${formatted} (roh: ${JSON.stringify(raw)})\n` +
+        `Aktualisiert: ${updated}`
+      );
+    } catch (e) { return err(e); }
+  }
+);
+
+/**
+ * Variable schreiben / Aktion auslösen
+ */
+server.tool(
+  'variable_set',
+  'Setzt eine IP-Symcon Variable oder löst eine Aktion aus (für Aktoren: RequestAction bevorzugt).',
+  {
+    variable_id:    z.number().int().positive(),
+    value:          z.union([z.boolean(), z.number(), z.string()]),
+    use_action:     z.boolean().default(true).describe('true = RequestAction (für Aktoren), false = SetValue (direkt)'),
+  },
+  async ({ variable_id, value, use_action }) => {
+    try {
+      const obj = await rpc<{ ObjectName: string }>('IPS_GetObject', [variable_id]);
+      if (use_action) {
+        await rpc('RequestAction', [variable_id, value]);
+        return ok(`✅ RequestAction auf "${obj.ObjectName}" (#${variable_id}) → ${value}`);
+      } else {
+        await rpc('SetValue', [variable_id, value]);
+        return ok(`✅ SetValue auf "${obj.ObjectName}" (#${variable_id}) → ${value}`);
+      }
+    } catch (e) { return err(e); }
+  }
+);
+
+/**
+ * Objektbaum/Struktur lesen
+ */
+server.tool(
+  'object_children',
+  'Listet alle Kind-Objekte eines IPS-Objekts auf (ID=0 für Root). Zeigt die Baumstruktur.',
+  { parent_id: z.number().int().default(0) },
+  async ({ parent_id }) => {
+    try {
+      const ids      = await rpc<number[]>('IPS_GetChildrenIDs', [parent_id]);
+      const typeNames = ['📁','🔧','📊','📄','⚡','🎬','🔗'];
+      const lines    = [`Kinder von #${parent_id} (${ids.length}):\n`];
+
+      for (const id of ids) {
+        const o = await rpc<{ ObjectName: string; ObjectType: number; HasChildren: boolean }>('IPS_GetObject', [id]);
+        const icon = typeNames[o.ObjectType] ?? '?';
+        lines.push(`${icon} #${String(id).padEnd(8)} "${o.ObjectName}"${o.HasChildren ? ' ▶' : ''}`);
+      }
+      return ok(lines.join('\n'));
+    } catch (e) { return err(e); }
+  }
+);
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// GRUPPE 3: SYSTEM & DIAGNOSE
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/**
+ * Status-Log lesen
+ * → Claude sieht Fehler nach Skript-Ausführung
+ */
+server.tool(
+  'system_log',
+  'Liest das IP-Symcon Statusprotokoll. Nach einem Skript-Fehler zeigt dies die genaue Fehlermeldung. ' +
+  'Claude nutzt das zur Fehlerdiagnose nach script_execute.',
+  {
+    types: z.array(z.number().int().min(0).max(6)).default([3, 4])
+             .describe('Log-Typen: 0=Info, 1=OK, 2=Hinweis, 3=Warnung, 4=Fehler, 5=Debug, 6=Custom'),
+    limit: z.number().int().min(1).max(100).default(20),
+  },
+  async ({ types, limit }) => {
+    try {
+      const loggerIDs = await rpc<number[]>(
+        'IPS_GetInstanceListByModuleID', ['{B69010EA-96D5-46DF-B885-24821B8C8DBD}']
+      );
+      if (!loggerIDs || loggerIDs.length === 0) {
+        return err('Keine UtilityControl-Logger-Instanz gefunden. System-Log nicht verfügbar.');
+      }
+      const loggerID = loggerIDs[0];
+
+      const typeLabels = ['ℹ️ Info','✅ OK','💬 Hinweis','⚠️ Warnung','❌ Fehler','🐛 Debug','📌 Custom'];
+      type LogMsg = { TimeStamp: number; Sender: string; Message: string; Type: number };
+      let messages: LogMsg[] = [];
+
+      for (const type of types) {
+        const msgs = await rpc<LogMsg[]>('UC_GetLastLogMessages', [loggerID, type]);
+        if (Array.isArray(msgs)) {
+          messages.push(...msgs.map(m => ({ ...m, Type: type })));
+        }
+      }
+
+      messages.sort((a, b) => b.TimeStamp - a.TimeStamp);
+      messages = messages.slice(0, limit);
+
+      if (messages.length === 0) {
+        return ok('📋 System-Log: keine Einträge für die gewählten Typen.');
+      }
+
+      const lines = [`📋 System-Log (${messages.length} Einträge):\n`];
+      for (const m of messages) {
+        const time = new Date(m.TimeStamp * 1000).toLocaleString('de-AT');
+        lines.push(`${typeLabels[m.Type] ?? m.Type} [${time}] ${m.Sender}: ${m.Message}`);
+      }
+      return ok(lines.join('\n'));
+    } catch (e) { return err(e); }
+  }
+);
+
+/**
+ * IPS System-Info
+ */
+server.tool(
+  'system_info',
+  'Gibt IP-Symcon Systeminformationen zurück (Version, Laufzeit).',
+  {},
+  async () => {
+    try {
+      const version  = await rpc<string>('IPS_GetKernelVersion', []);
+      const revision = await rpc<string>('IPS_GetKernelRevision', []);
+      const uptime   = await rpc<number>('IPS_GetKernelRuntime', []);
+      const h = Math.floor(uptime / 3600);
+      const m = Math.floor((uptime % 3600) / 60);
+      return ok(`🏠 IP-Symcon ${version} (Rev. ${revision})\nLaufzeit: ${h}h ${m}min\nHost: ${IPS_HOST}:${IPS_PORT}`);
+    } catch (e) { return err(e); }
+  }
+);
+
+/**
+ * PHP-Code direkt evaluieren (ohne persistentes Skript)
+ * → Claude kann Code-Schnipsel testen ohne ein Skript anzulegen
+ */
+server.tool(
+  'php_eval',
+  'Führt PHP-Code direkt in IP-Symcon aus ohne ein persistentes Skript anzulegen. ' +
+  'Ideal zum schnellen Testen von Code-Schnipseln, Variablen-IDs prüfen, etc. ' +
+  'Erstellt intern ein Temp-Skript, führt es aus, löscht es wieder.',
+  {
+    code: z.string().min(1).describe('PHP-Code der ausgeführt werden soll (ohne <?php Tag)'),
+  },
+  async ({ code }) => {
+    let temp_id: number | null = null;
+    try {
+      // Temp-Skript mit eindeutigem Namen anlegen (verhindert Kollisionen bei parallelen Calls)
+      const tag = `__claude_eval_${Date.now()}_${Math.floor(Math.random() * 100000)}__`;
+      temp_id = await rpc<number>('IPS_CreateScript', [0]);
+      await rpc('IPS_SetName', [temp_id, tag]);
+      const phpCode = code.trimStart().startsWith('<?') ? code : `<?php\n${code}`;
+      await rpc('IPS_SetScriptContent', [temp_id, phpCode]);
+
+      // Ausführen
+      const start  = Date.now();
+      const result = await rpc<string>('IPS_RunScript', [temp_id]);
+      const ms     = Date.now() - start;
+
+      const info = await rpc<{ ScriptIsBroken: boolean }>('IPS_GetScript', [temp_id]);
+
+      if (info.ScriptIsBroken) {
+        // Bei Fehler: letzten Fehler-Logeintrag holen für aussagekräftige Diagnose
+        let detail = '';
+        try {
+          const loggerIDs = await rpc<number[]>('IPS_GetInstanceListByModuleID', ['{B69010EA-96D5-46DF-B885-24821B8C8DBD}']);
+          if (loggerIDs?.length) {
+            const errs = await rpc<Array<{ Message: string; TimeStamp: number }>>('UC_GetLastLogMessages', [loggerIDs[0], 4]);
+            if (Array.isArray(errs) && errs.length) {
+              detail = `\nFehlermeldung: ${errs[errs.length - 1].Message}`;
+            }
+          }
+        } catch {}
+        return ok(`🧪 PHP Eval (${ms}ms) – ❌ Fehler${detail}\nRückgabe: ${result ?? '(keine)'}`);
+      }
+
+      return ok(`🧪 PHP Eval (${ms}ms) – ✅ OK\nRückgabe: ${result ?? '(kein Rückgabewert)'}`);
+    } catch (e) {
+      return err(e);
+    } finally {
+      // Temp-Skript immer aufräumen
+      if (temp_id !== null) {
+        try { await rpc('IPS_DeleteScript', [temp_id]); } catch {}
+      }
+    }
+  }
+);
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// SERVER START
+// ═══════════════════════════════════════════════════════════════════════════════
+async function main() {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+  process.stderr.write(`🏠 IPS Automation MCP Server gestartet\n`);
+  process.stderr.write(`   IPS: http://${IPS_HOST}:${IPS_PORT}\n`);
+  process.stderr.write(`   User: ${IPS_USER || '(nicht gesetzt!)'}\n`);
+}
+
+main().catch(e => {
+  process.stderr.write(`FATAL: ${e}\n`);
+  process.exit(1);
+});
