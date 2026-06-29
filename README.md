@@ -25,6 +25,7 @@ Claude bekommt 13 Tools, mit denen es eigenständig in deinem IPS-System arbeite
 | `script_execute` | Skript ausführen + Ergebnis/Laufzeit zurückgeben |
 | `script_delete` | Skript löschen |
 | `php_eval` | PHP-Code direkt testen (über temporäres Skript, wird automatisch aufgeräumt) |
+| `cleanup_eval_scripts` | Verwaiste Temp-Skripte aufräumen (mit Vorschau-Modus) |
 
 ### Kontext-Tools
 | Tool | Beschreibung |
@@ -199,6 +200,19 @@ Der Server hat **vollen Lese- und Schreibzugriff** (inkl. Löschen und Ausführe
 IPS-Skripte. Die `claude_desktop_config.json` enthält dein Fernzugriff-Passwort im Klartext –
 behandle sie entsprechend vertraulich und committe sie **niemals** in ein öffentliches Repo
 (sie ist in der `.gitignore` ausgeschlossen).
+
+---
+
+## Changelog
+
+### v2.1.0
+- **Fix:** Temporäre `php_eval`-Skripte werden jetzt zuverlässig gelöscht (inkl. PHP-Datei auf der Platte). Ursache war der fehlende zweite Parameter `delete_file` bei `IPS_DeleteScript`.
+- Automatisches Aufräumen verwaister `__claude_eval_`-Skripte beim Serverstart
+- Neues Tool `cleanup_eval_scripts` (mit Vorschau-Modus) zum manuellen Aufräumen
+- `script_delete` nutzt jetzt ebenfalls robustes Löschen + Typprüfung
+
+### v2.0.0
+- Erste Veröffentlichung mit 13 Tools für Skript-Automatisierung
 
 ---
 
