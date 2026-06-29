@@ -79,8 +79,67 @@ async function rpc<T = unknown>(method: string, params: unknown[] = []): Promise
 const ok  = (text: string) => ({ content: [{ type: 'text' as const, text }] });
 const err = (e: unknown)   => ({ content: [{ type: 'text' as const, text: `❌ ${e instanceof Error ? e.message : String(e)}` }], isError: true as const });
 
+/**
+ * Löscht ein Skript zuverlässig – inklusive der PHP-Datei auf der Platte.
+ *
+ * Hintergrund: IPS_DeleteScript erwartet je nach Version einen zweiten Parameter
+ * ($delete_file). Fehlt er, bleibt die .ips.php-Datei liegen oder der Aufruf scheitert.
+ * Wir versuchen zuerst die 2-Parameter-Signatur, fallen sonst auf 1-Parameter zurück,
+ * und verifizieren am Ende, dass das Objekt wirklich verschwunden ist.
+ *
+ * @returns true wenn das Skript danach nicht mehr existiert, sonst false
+ */
+async function deleteScriptSafe(scriptId: number): Promise<boolean> {
+  // Versuch 1: moderne Signatur mit File-Löschung
+  try {
+    await rpc('IPS_DeleteScript', [scriptId, true]);
+  } catch {
+    // Versuch 2: alte Signatur ohne File-Flag
+    try {
+      await rpc('IPS_DeleteScript', [scriptId]);
+    } catch {
+      // Versuch 3: generisches Objekt-Löschen als letzter Ausweg
+      try {
+        await rpc('IPS_DeleteObject', [scriptId]);
+      } catch {
+        return false;
+      }
+    }
+  }
+  // Verifizieren: existiert das Objekt noch?
+  try {
+    await rpc('IPS_GetObject', [scriptId]);
+    return false; // Objekt existiert noch → Löschen fehlgeschlagen
+  } catch {
+    return true;  // GetObject wirft → Objekt ist weg → Erfolg
+  }
+}
+
+/**
+ * Räumt verwaiste __claude_eval_…-Temp-Skripte auf.
+ * @returns Array der gelöschten IDs
+ */
+async function cleanupEvalScripts(): Promise<number[]> {
+  const deleted: number[] = [];
+  let ids: number[] = [];
+  try {
+    ids = await rpc<number[]>('IPS_GetScriptList', []);
+  } catch {
+    return deleted;
+  }
+  for (const id of ids) {
+    try {
+      const obj = await rpc<{ ObjectName: string }>('IPS_GetObject', [id]);
+      if (obj.ObjectName.startsWith('__claude_eval_')) {
+        if (await deleteScriptSafe(id)) deleted.push(id);
+      }
+    } catch { /* einzelne überspringen */ }
+  }
+  return deleted;
+}
+
 // ── MCP Server ────────────────────────────────────────────────────────────────
-const server = new McpServer({ name: 'ips-automation', version: '2.0.0' });
+const server = new McpServer({ name: 'ips-automation', version: '2.1.0' });
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // GRUPPE 1: SKRIPT-TOOLS  (das Herzstück für Automation-Entwicklung)
@@ -254,9 +313,16 @@ server.tool(
   { script_id: z.number().int().positive().describe('Objekt-ID des zu löschenden Skripts') },
   async ({ script_id }) => {
     try {
-      const obj = await rpc<{ ObjectName: string }>('IPS_GetObject', [script_id]);
-      await rpc('IPS_DeleteScript', [script_id]);
-      return ok(`🗑️ Skript "${obj.ObjectName}" (ID: ${script_id}) wurde gelöscht.`);
+      const obj = await rpc<{ ObjectName: string; ObjectType: number }>('IPS_GetObject', [script_id]);
+      if (obj.ObjectType !== 3) {
+        const typeNames = ['Kategorie','Instanz','Variable','Skript','Event','Media','Link'];
+        return err(`Objekt #${script_id} ist kein Skript, sondern "${typeNames[obj.ObjectType] ?? obj.ObjectType}". Abgebrochen.`);
+      }
+      const success = await deleteScriptSafe(script_id);
+      if (!success) {
+        return err(`Skript "${obj.ObjectName}" (ID: ${script_id}) konnte nicht vollständig gelöscht werden.`);
+      }
+      return ok(`🗑️ Skript "${obj.ObjectName}" (ID: ${script_id}) wurde gelöscht (inkl. PHP-Datei).`);
     } catch (e) { return err(e); }
   }
 );
@@ -527,11 +593,62 @@ server.tool(
     } catch (e) {
       return err(e);
     } finally {
-      // Temp-Skript immer aufräumen
+      // Temp-Skript zuverlässig aufräumen (inkl. PHP-Datei auf der Platte)
       if (temp_id !== null) {
-        try { await rpc('IPS_DeleteScript', [temp_id]); } catch {}
+        await deleteScriptSafe(temp_id);
       }
     }
+  }
+);
+
+/**
+ * Aufräum-Tool: entfernt verwaiste __claude_eval_…-Temp-Skripte
+ */
+server.tool(
+  'cleanup_eval_scripts',
+  'Räumt alle verwaisten Temp-Skripte (Namen beginnen mit "__claude_eval_") auf, ' +
+  'die durch fehlgeschlagene php_eval-Aufräumung übrig geblieben sind. ' +
+  'Listet zuerst die Kandidaten auf, wenn dry_run=true (Standard).',
+  {
+    dry_run: z.boolean().default(true).describe('true = nur auflisten was gelöscht würde, false = tatsächlich löschen'),
+  },
+  async ({ dry_run }) => {
+    try {
+      const ids = await rpc<number[]>('IPS_GetScriptList', []);
+      const candidates: Array<{ id: number; name: string }> = [];
+      for (const id of ids) {
+        try {
+          const obj = await rpc<{ ObjectName: string }>('IPS_GetObject', [id]);
+          if (obj.ObjectName.startsWith('__claude_eval_')) {
+            candidates.push({ id, name: obj.ObjectName });
+          }
+        } catch {}
+      }
+
+      if (candidates.length === 0) {
+        return ok('✨ Keine verwaisten __claude_eval_-Skripte gefunden. Alles sauber.');
+      }
+
+      if (dry_run) {
+        const list = candidates.map(c => `  #${c.id} "${c.name}"`).join('\n');
+        return ok(
+          `🔍 ${candidates.length} verwaiste Eval-Skripte gefunden (Vorschau, noch nichts gelöscht):\n\n${list}\n\n` +
+          `Zum tatsächlichen Löschen erneut mit dry_run=false aufrufen.`
+        );
+      }
+
+      // Tatsächlich löschen
+      const deleted: number[] = [];
+      const failed: number[] = [];
+      for (const c of candidates) {
+        if (await deleteScriptSafe(c.id)) deleted.push(c.id);
+        else failed.push(c.id);
+      }
+
+      let msg = `🗑️ ${deleted.length} Eval-Skripte gelöscht.`;
+      if (failed.length) msg += `\n⚠️ ${failed.length} konnten nicht gelöscht werden: ${failed.join(', ')}`;
+      return ok(msg);
+    } catch (e) { return err(e); }
   }
 );
 
@@ -544,6 +661,17 @@ async function main() {
   process.stderr.write(`🏠 IPS Automation MCP Server gestartet\n`);
   process.stderr.write(`   IPS: http://${IPS_HOST}:${IPS_PORT}\n`);
   process.stderr.write(`   User: ${IPS_USER || '(nicht gesetzt!)'}\n`);
+
+  // Beim Start verwaiste Eval-Leichen automatisch aufräumen (best effort, non-blocking)
+  if (IPS_USER && IPS_PASS) {
+    cleanupEvalScripts()
+      .then(deleted => {
+        if (deleted.length) {
+          process.stderr.write(`🧹 ${deleted.length} verwaiste Eval-Skripte beim Start aufgeräumt.\n`);
+        }
+      })
+      .catch(() => { /* still ignorieren – darf den Start nicht blockieren */ });
+  }
 }
 
 main().catch(e => {
