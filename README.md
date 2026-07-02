@@ -170,6 +170,7 @@ Claude ruft dann `script_list` auf und listet deine Skripte.
 | `IPS_USER` | – | Lizenz-E-Mail (Pflicht) |
 | `IPS_PASS` | – | Fernzugriff-Passwort (Pflicht) |
 | `IPS_HTTPS` | `false` | HTTPS statt HTTP |
+| `IPS_TIMEOUT` | `30000` | Timeout pro Anfrage in ms – auf langsamen/großen Systemen (Raspi, große DB) höher setzen |
 
 ---
 
@@ -204,6 +205,11 @@ behandle sie entsprechend vertraulich und committe sie **niemals** in ein öffen
 ---
 
 ## Changelog
+
+### v2.2.0
+- **Performance:** `object_search`, `script_list` und `object_children` laufen jetzt vollständig **serverseitig in IP-Symcon** (ein einziger RPC-Call statt tausender Einzelanfragen). Damit funktionieren sie auch auf großen Systemen (>10.000 Objekte) zuverlässig, ohne Timeout. Behebt „Failed to call tool object_search" / „MCP-Server reagiert nicht".
+- **Konfigurierbarer Timeout** über `IPS_TIMEOUT` (Standard jetzt 30s statt 15s) – für langsame Hosts wie Raspberry Pi
+- Interne `evalPhp`-Hilfsfunktion für zuverlässige serverseitige Ausführung mit echtem JSON-Rückgabewert
 
 ### v2.1.0
 - **Fix:** Temporäre `php_eval`-Skripte werden jetzt zuverlässig gelöscht (inkl. PHP-Datei auf der Platte). Ursache war der fehlende zweite Parameter `delete_file` bei `IPS_DeleteScript`.

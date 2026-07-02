@@ -32,6 +32,8 @@ const IPS_PORT = process.env.IPS_PORT ?? '3777';
 const IPS_USER = process.env.IPS_USER ?? '';
 const IPS_PASS = process.env.IPS_PASS ?? '';
 const IPS_URL  = `http://${IPS_HOST}:${IPS_PORT}/api/`;
+// Timeout konfigurierbar – auf langsamen Systemen (Raspi, große DB) höher setzen.
+const IPS_TIMEOUT = parseInt(process.env.IPS_TIMEOUT ?? '30000', 10);
 
 // ── JSON-RPC Basis-Client ─────────────────────────────────────────────────────
 let rpcId = 0;
@@ -46,11 +48,11 @@ async function rpc<T = unknown>(method: string, params: unknown[] = []): Promise
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Authorization': `Basic ${auth}` },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(IPS_TIMEOUT),
     });
   } catch (e) {
     if (e instanceof Error && e.name === 'TimeoutError') {
-      throw new Error(`Timeout (15s) bei ${method} – IPS unter ${IPS_HOST}:${IPS_PORT} erreichbar?`);
+      throw new Error(`Timeout (${Math.round(IPS_TIMEOUT/1000)}s) bei ${method} – IPS unter ${IPS_HOST}:${IPS_PORT} erreichbar? Bei großen Systemen ggf. IPS_TIMEOUT erhöhen.`);
     }
     throw new Error(`Verbindung zu IPS fehlgeschlagen (${IPS_HOST}:${IPS_PORT}): ${e instanceof Error ? e.message : String(e)}`);
   }
@@ -138,8 +140,49 @@ async function cleanupEvalScripts(): Promise<number[]> {
   return deleted;
 }
 
+/**
+ * Führt PHP-Code serverseitig in IPS aus und liefert den echten Rückgabewert zurück.
+ *
+ * Anders als IPS_RunScript (das nur den letzten Ausdruck als String liefert) nutzen wir
+ * ein Temp-Skript und übertragen das Ergebnis zuverlässig als JSON. Damit lassen sich
+ * ganze Suchvorgänge in EINEM einzigen RPC-Call innerhalb von IPS erledigen – statt
+ * tausender einzelner IPS_GetObject-Roundtrips vom Client aus.
+ *
+ * Der PHP-Code sollte seinen Rückgabewert per `return <wert>;` liefern (beliebiger
+ * JSON-serialisierbarer Typ). Das Temp-Skript wird garantiert wieder aufgeräumt.
+ */
+async function evalPhp<T = unknown>(phpBody: string): Promise<T> {
+  let temp_id: number | null = null;
+  try {
+    const tag = `__claude_eval_${Date.now()}_${Math.floor(Math.random() * 100000)}__`;
+    temp_id = await rpc<number>('IPS_CreateScript', [0]);
+    await rpc('IPS_SetName', [temp_id, tag]);
+    // Der Trick: wir wrappen den Body in eine Funktion, fangen den Return ab
+    // und geben ihn als JSON über die IPS-Rückgabe aus.
+    const wrapped =
+      `<?php\n` +
+      `$__result = (function() {\n${phpBody}\n})();\n` +
+      `echo json_encode($__result);\n`;
+    await rpc('IPS_SetScriptContent', [temp_id, wrapped]);
+    const raw = await rpc<string>('IPS_RunScript', [temp_id]);
+    // IPS_RunScript liefert die echo-Ausgabe als String
+    if (raw === undefined || raw === null || raw === '') {
+      return null as T;
+    }
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return raw as unknown as T;
+    }
+  } finally {
+    if (temp_id !== null) {
+      await deleteScriptSafe(temp_id);
+    }
+  }
+}
+
 // ── MCP Server ────────────────────────────────────────────────────────────────
-const server = new McpServer({ name: 'ips-automation', version: '2.1.0' });
+const server = new McpServer({ name: 'ips-automation', version: '2.2.0' });
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // GRUPPE 1: SKRIPT-TOOLS  (das Herzstück für Automation-Entwicklung)
@@ -284,19 +327,42 @@ server.tool(
   },
   async ({ search }) => {
     try {
-      const ids    = await rpc<number[]>('IPS_GetScriptList', []);
-      const term   = search.toLowerCase();
-      const lines: string[] = [`📋 IP-Symcon Skripte (${ids.length} gesamt):\n`];
+      // Serverseitig in IPS auflisten – ein einziger RPC-Call statt N Roundtrips.
+      const term = search.toLowerCase().replace(/'/g, "\\'");
+      const php = `
+        $term = '${term}';
+        $out = [];
+        $total = 0;
+        foreach (IPS_GetScriptList() as $id) {
+            $total++;
+            $o = IPS_GetObject($id);
+            if ($term !== '' && mb_stripos($o['ObjectName'], $term) === false) continue;
+            $s = IPS_GetScript($id);
+            $out[] = [
+                'id'       => $id,
+                'name'     => $o['ObjectName'],
+                'info'     => $o['ObjectInfo'],
+                'broken'   => $s['ScriptIsBroken'],
+                'executed' => $s['ScriptExecuted'],
+            ];
+        }
+        return ['total' => $total, 'items' => $out];
+      `;
 
-      for (const id of ids) {
-        const obj  = await rpc<{ ObjectName: string; ObjectInfo: string }>('IPS_GetObject', [id]);
-        if (term && !obj.ObjectName.toLowerCase().includes(term)) continue;
-        const info = await rpc<{ ScriptIsBroken: boolean; ScriptExecuted: number }>('IPS_GetScript', [id]);
-        const lastRun = info.ScriptExecuted
-          ? new Date(info.ScriptExecuted * 1000).toLocaleString('de-AT')
+      type SItem = { id: number; name: string; info: string; broken: boolean; executed: number };
+      const res = await evalPhp<{ total: number; items: SItem[] }>(php);
+
+      if (!res) return err('Keine Antwort von IPS erhalten.');
+
+      const lines: string[] = [
+        `📋 IP-Symcon Skripte (${res.total} gesamt${search ? `, ${res.items.length} passend zu "${search}"` : ''}):\n`,
+      ];
+      for (const s of res.items) {
+        const lastRun = s.executed
+          ? new Date(s.executed * 1000).toLocaleString('de-AT')
           : 'nie';
-        const status = info.ScriptIsBroken ? '❌' : '✅';
-        lines.push(`${status} #${id.toString().padEnd(8)} "${obj.ObjectName}"${obj.ObjectInfo ? ' – ' + obj.ObjectInfo : ''} (zuletzt: ${lastRun})`);
+        const status = s.broken ? '❌' : '✅';
+        lines.push(`${status} #${String(s.id).padEnd(8)} "${s.name}"${s.info ? ' – ' + s.info : ''} (zuletzt: ${lastRun})`);
       }
 
       return ok(lines.join('\n'));
@@ -348,47 +414,52 @@ server.tool(
   },
   async ({ query, types, max }) => {
     try {
-      // IPS_GetObjectList liefert ein Array aller Objekt-IDs
-      const ids = await rpc<number[]>('IPS_GetObjectList', []);
-      const term = query.toLowerCase();
+      // Suche läuft komplett SERVERSEITIG in IPS (ein einziger RPC-Call).
+      // Das ist auch bei >10.000 Objekten schnell, weil keine tausenden
+      // Einzel-Roundtrips vom Client nötig sind.
       const typeNames = ['Kategorie','Instanz','Variable','Skript','Event','Media','Link'];
+      const q = query.toLowerCase().replace(/'/g, "\\'");
+      const typeFilter = JSON.stringify(types);
 
-      // Objekte parallel in Blöcken lesen (Concurrency begrenzen, um IPS nicht zu fluten)
-      const BATCH = 25;
-      const matched: Array<{ id: number; name: string; type: number }> = [];
-
-      for (let i = 0; i < ids.length && matched.length < max; i += BATCH) {
-        const slice = ids.slice(i, i + BATCH);
-        const objs = await Promise.all(slice.map(async id => {
-          try {
-            const o = await rpc<{ ObjectName: string; ObjectType: number }>('IPS_GetObject', [id]);
-            return { id, name: o.ObjectName, type: o.ObjectType };
-          } catch { return null; }
-        }));
-        for (const o of objs) {
-          if (!o) continue;
-          if (!o.name.toLowerCase().includes(term)) continue;
-          if (types.length > 0 && !types.includes(o.type)) continue;
-          matched.push(o);
-          if (matched.length >= max) break;
+      const php = `
+        $term = '${q}';
+        $types = json_decode('${typeFilter}', true);
+        $max = ${max};
+        $out = [];
+        foreach (IPS_GetObjectList() as $id) {
+            if (count($out) >= $max) break;
+            $o = IPS_GetObject($id);
+            if (mb_stripos($o['ObjectName'], $term) === false) continue;
+            if (!empty($types) && !in_array($o['ObjectType'], $types)) continue;
+            $entry = [
+                'id'   => $id,
+                'name' => $o['ObjectName'],
+                'type' => $o['ObjectType'],
+                'val'  => null,
+            ];
+            if ($o['ObjectType'] === 2) { // Variable → formatierter Wert
+                $entry['val'] = @GetValueFormatted($id);
+            }
+            $out[] = $entry;
         }
-      }
+        return ['total' => count($out), 'items' => $out];
+      `;
 
-      if (matched.length === 0) {
+      type Hit = { id: number; name: string; type: number; val: string | null };
+      const res = await evalPhp<{ total: number; items: Hit[] }>(php);
+
+      if (!res || !res.items || res.items.length === 0) {
         return ok(`🔍 "${query}" – keine Treffer.`);
       }
 
-      // Werte für Variablen-Treffer parallel nachladen
-      const lines: string[] = [`🔍 "${query}" – ${matched.length} Treffer${matched.length >= max ? ' (Limit erreicht)' : ''}:\n`];
-      const withValues = await Promise.all(matched.map(async h => {
-        let extra = '';
-        if (h.type === 2) {
-          try { extra = ` = ${await rpc<string>('GetValueFormatted', [h.id])}`; } catch {}
-        }
-        return `#${String(h.id).padEnd(8)} [${typeNames[h.type] ?? h.type}] "${h.name}"${extra}`;
-      }));
-      lines.push(...withValues);
-
+      const limitHit = res.items.length >= max;
+      const lines: string[] = [
+        `🔍 "${query}" – ${res.items.length} Treffer${limitHit ? ' (Limit erreicht, ggf. max erhöhen)' : ''}:\n`,
+      ];
+      for (const h of res.items) {
+        const extra = h.val !== null && h.val !== undefined ? ` = ${h.val}` : '';
+        lines.push(`#${String(h.id).padEnd(8)} [${typeNames[h.type] ?? h.type}] "${h.name}"${extra}`);
+      }
       return ok(lines.join('\n'));
     } catch (e) { return err(e); }
   }
@@ -457,14 +528,25 @@ server.tool(
   { parent_id: z.number().int().default(0) },
   async ({ parent_id }) => {
     try {
-      const ids      = await rpc<number[]>('IPS_GetChildrenIDs', [parent_id]);
+      const php = `
+        $out = [];
+        foreach (IPS_GetChildrenIDs(${parent_id}) as $id) {
+            $o = IPS_GetObject($id);
+            $out[] = ['id' => $id, 'name' => $o['ObjectName'], 'type' => $o['ObjectType'], 'hasChildren' => $o['HasChildren']];
+        }
+        return $out;
+      `;
+      type Child = { id: number; name: string; type: number; hasChildren: boolean };
+      const kids = await evalPhp<Child[]>(php);
       const typeNames = ['📁','🔧','📊','📄','⚡','🎬','🔗'];
-      const lines    = [`Kinder von #${parent_id} (${ids.length}):\n`];
 
-      for (const id of ids) {
-        const o = await rpc<{ ObjectName: string; ObjectType: number; HasChildren: boolean }>('IPS_GetObject', [id]);
-        const icon = typeNames[o.ObjectType] ?? '?';
-        lines.push(`${icon} #${String(id).padEnd(8)} "${o.ObjectName}"${o.HasChildren ? ' ▶' : ''}`);
+      if (!kids || kids.length === 0) {
+        return ok(`Objekt #${parent_id} hat keine Kinder.`);
+      }
+      const lines = [`Kinder von #${parent_id} (${kids.length}):\n`];
+      for (const o of kids) {
+        const icon = typeNames[o.type] ?? '?';
+        lines.push(`${icon} #${String(o.id).padEnd(8)} "${o.name}"${o.hasChildren ? ' ▶' : ''}`);
       }
       return ok(lines.join('\n'));
     } catch (e) { return err(e); }
