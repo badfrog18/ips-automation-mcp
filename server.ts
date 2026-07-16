@@ -141,10 +141,19 @@ async function cleanupEvalScripts(): Promise<number[]> {
 }
 
 /**
+ * Serialisiert einen String injection-sicher für die Einbettung in PHP-Code.
+ * Base64 umgeht alle Quoting-Probleme (Quotes, Backslashes, Umlaute, Newlines).
+ */
+function phpString(s: string): string {
+  return `base64_decode('${Buffer.from(s, 'utf8').toString('base64')}')`;
+}
+
+/**
  * Führt PHP-Code serverseitig in IPS aus und liefert den echten Rückgabewert zurück.
  *
- * Anders als IPS_RunScript (das nur den letzten Ausdruck als String liefert) nutzen wir
- * ein Temp-Skript und übertragen das Ergebnis zuverlässig als JSON. Damit lassen sich
+ * WICHTIG: IPS_RunScript läuft asynchron und liefert nur `true` – die echo-Ausgabe
+ * landet dann nur im IPS-Log. Deshalb nutzen wir IPS_RunScriptWait: das führt das
+ * Skript synchron aus und gibt die echo-Ausgabe als String zurück. Damit lassen sich
  * ganze Suchvorgänge in EINEM einzigen RPC-Call innerhalb von IPS erledigen – statt
  * tausender einzelner IPS_GetObject-Roundtrips vom Client aus.
  *
@@ -158,14 +167,15 @@ async function evalPhp<T = unknown>(phpBody: string): Promise<T> {
     temp_id = await rpc<number>('IPS_CreateScript', [0]);
     await rpc('IPS_SetName', [temp_id, tag]);
     // Der Trick: wir wrappen den Body in eine Funktion, fangen den Return ab
-    // und geben ihn als JSON über die IPS-Rückgabe aus.
+    // und geben ihn als JSON über die echo-Ausgabe zurück.
     const wrapped =
       `<?php\n` +
       `$__result = (function() {\n${phpBody}\n})();\n` +
       `echo json_encode($__result);\n`;
     await rpc('IPS_SetScriptContent', [temp_id, wrapped]);
-    const raw = await rpc<string>('IPS_RunScript', [temp_id]);
-    // IPS_RunScript liefert die echo-Ausgabe als String
+    // Synchron ausführen – liefert die echo-Ausgabe zurück (und macht das
+    // anschließende Löschen im finally-Block gefahrlos, da das Skript fertig ist).
+    const raw = await rpc<string>('IPS_RunScriptWait', [temp_id]);
     if (raw === undefined || raw === null || raw === '') {
       return null as T;
     }
@@ -182,7 +192,7 @@ async function evalPhp<T = unknown>(phpBody: string): Promise<T> {
 }
 
 // ── MCP Server ────────────────────────────────────────────────────────────────
-const server = new McpServer({ name: 'ips-automation', version: '2.2.0' });
+const server = new McpServer({ name: 'ips-automation', version: '2.3.0' });
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // GRUPPE 1: SKRIPT-TOOLS  (das Herzstück für Automation-Entwicklung)
@@ -269,7 +279,7 @@ server.tool(
     } catch (e) {
       // Rollback: bei Teilfehler das halb angelegte Skript wieder entfernen
       if (new_id !== null) {
-        try { await rpc('IPS_DeleteScript', [new_id]); } catch {}
+        try { await deleteScriptSafe(new_id); } catch {}
       }
       return err(e);
     }
@@ -282,12 +292,12 @@ server.tool(
  */
 server.tool(
   'script_execute',
-  'Führt ein IP-Symcon Skript aus und gibt das Ergebnis (Return-Value und Laufzeit) zurück. ' +
+  'Führt ein IP-Symcon Skript synchron aus und gibt die Ausgabe (echo/print) und Laufzeit zurück. ' +
   'Claude kann damit eigene Skripte nach dem Schreiben sofort testen.',
   {
     script_id:  z.number().int().positive().describe('Objekt-ID des auszuführenden Skripts'),
     parameters: z.record(z.union([z.string(), z.number(), z.boolean()])).optional()
-                  .describe('Optionale Parameter als Key-Value-Objekt für IPS_RunScriptEx'),
+                  .describe('Optionale Parameter als Key-Value-Objekt (landen in $_IPS)'),
   },
   async ({ script_id, parameters }) => {
     try {
@@ -295,10 +305,12 @@ server.tool(
       const start = Date.now();
       let result: string;
 
+      // Wait-Varianten: laufen synchron und liefern die echo-Ausgabe zurück.
+      // (IPS_RunScript/-Ex laufen asynchron und geben nur `true` zurück.)
       if (parameters && Object.keys(parameters).length > 0) {
-        result = await rpc<string>('IPS_RunScriptEx', [script_id, parameters]);
+        result = await rpc<string>('IPS_RunScriptWaitEx', [script_id, parameters]);
       } else {
-        result = await rpc<string>('IPS_RunScript', [script_id]);
+        result = await rpc<string>('IPS_RunScriptWait', [script_id]);
       }
 
       const ms = Date.now() - start;
@@ -308,7 +320,7 @@ server.tool(
       return ok(
         `▶️ Skript "${obj.ObjectName}" ausgeführt (${ms}ms)\n` +
         `Status: ${info.ScriptIsBroken ? '❌ FEHLER – Skript ist als defekt markiert!' : '✅ Erfolgreich'}\n` +
-        `Rückgabe: ${result ?? '(kein Rückgabewert)'}`
+        `Ausgabe: ${result || '(keine Ausgabe)'}`
       );
     } catch (e) { return err(e); }
   }
@@ -328,9 +340,8 @@ server.tool(
   async ({ search }) => {
     try {
       // Serverseitig in IPS auflisten – ein einziger RPC-Call statt N Roundtrips.
-      const term = search.toLowerCase().replace(/'/g, "\\'");
       const php = `
-        $term = '${term}';
+        $term = ${phpString(search)};
         $out = [];
         $total = 0;
         foreach (IPS_GetScriptList() as $id) {
@@ -418,11 +429,10 @@ server.tool(
       // Das ist auch bei >10.000 Objekten schnell, weil keine tausenden
       // Einzel-Roundtrips vom Client nötig sind.
       const typeNames = ['Kategorie','Instanz','Variable','Skript','Event','Media','Link'];
-      const q = query.toLowerCase().replace(/'/g, "\\'");
       const typeFilter = JSON.stringify(types);
 
       const php = `
-        $term = '${q}';
+        $term = ${phpString(query)};
         $types = json_decode('${typeFilter}', true);
         $max = ${max};
         $out = [];
@@ -617,12 +627,15 @@ server.tool(
   {},
   async () => {
     try {
-      const version  = await rpc<string>('IPS_GetKernelVersion', []);
-      const revision = await rpc<string>('IPS_GetKernelRevision', []);
-      const uptime   = await rpc<number>('IPS_GetKernelRuntime', []);
-      const h = Math.floor(uptime / 3600);
+      const version   = await rpc<string>('IPS_GetKernelVersion', []);
+      const revision  = await rpc<string>('IPS_GetKernelRevision', []);
+      // IPS_GetKernelRuntime existiert nicht (mehr) – Uptime aus der Startzeit berechnen.
+      const startTime = await rpc<number>('IPS_GetKernelStartTime', []);
+      const uptime    = Math.max(0, Math.floor(Date.now() / 1000) - startTime);
+      const d = Math.floor(uptime / 86400);
+      const h = Math.floor((uptime % 86400) / 3600);
       const m = Math.floor((uptime % 3600) / 60);
-      return ok(`🏠 IP-Symcon ${version} (Rev. ${revision})\nLaufzeit: ${h}h ${m}min\nHost: ${IPS_HOST}:${IPS_PORT}`);
+      return ok(`🏠 IP-Symcon ${version} (Rev. ${revision.slice(0, 10)})\nLaufzeit: ${d ? `${d}d ` : ''}${h}h ${m}min\nHost: ${IPS_HOST}:${IPS_PORT}`);
     } catch (e) { return err(e); }
   }
 );
@@ -649,9 +662,11 @@ server.tool(
       const phpCode = code.trimStart().startsWith('<?') ? code : `<?php\n${code}`;
       await rpc('IPS_SetScriptContent', [temp_id, phpCode]);
 
-      // Ausführen
+      // Synchron ausführen – IPS_RunScriptWait liefert die echo-Ausgabe zurück.
+      // (IPS_RunScript läuft asynchron, gibt nur `true` zurück und die Ausgabe
+      // landet dann bloß im IPS-Log statt hier.)
       const start  = Date.now();
-      const result = await rpc<string>('IPS_RunScript', [temp_id]);
+      const result = await rpc<string>('IPS_RunScriptWait', [temp_id]);
       const ms     = Date.now() - start;
 
       const info = await rpc<{ ScriptIsBroken: boolean }>('IPS_GetScript', [temp_id]);
@@ -668,10 +683,10 @@ server.tool(
             }
           }
         } catch {}
-        return ok(`🧪 PHP Eval (${ms}ms) – ❌ Fehler${detail}\nRückgabe: ${result ?? '(keine)'}`);
+        return ok(`🧪 PHP Eval (${ms}ms) – ❌ Fehler${detail}\nAusgabe: ${result || '(keine)'}`);
       }
 
-      return ok(`🧪 PHP Eval (${ms}ms) – ✅ OK\nRückgabe: ${result ?? '(kein Rückgabewert)'}`);
+      return ok(`🧪 PHP Eval (${ms}ms) – ✅ OK\nAusgabe: ${result || '(keine Ausgabe – echo/print verwenden)'}`);
     } catch (e) {
       return err(e);
     } finally {

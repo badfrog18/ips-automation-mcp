@@ -1,6 +1,6 @@
 {
   "name": "ips-automation-mcp",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "MCP Server für IP-Symcon Script-Automatisierung via Claude",
   "type": "module",
   "main": "dist/server.js",
